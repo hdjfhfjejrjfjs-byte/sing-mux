@@ -183,6 +183,6 @@ func yaMuxConfig() *yamux.Config {
 	config.LogOutput = io.Discard
 	config.StreamCloseTimeout = TCPTimeout
 	config.StreamOpenTimeout = TCPTimeout
-	config.MaxStreamWindowSize = hYamuxStreamWindow //H: see h_yamux.go
+	config.MaxStreamWindowSize = hYamuxStreamWindow() //H: see h_yamux.go
 	return config
 }
