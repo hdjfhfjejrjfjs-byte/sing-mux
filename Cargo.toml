@@ -1,0 +1,22 @@
+[package]
+name = "sing-mux"
+version = "0.3.10"
+edition = "2024"
+description = "Pure-Rust async stream & packet multiplexer (smux, yamux, h2mux, rmux, padding, brutal) for hiddify-sing-box"
+license = "MIT"
+
+[dependencies]
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
+async-trait = "0.1"
+bytes = "1.10"
+h2 = "0.4"
+http = "1.2"
+parking_lot = "0.12"
+rand = "0.8"
+tokio = { version = "1.43", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["full", "test-util"] }
