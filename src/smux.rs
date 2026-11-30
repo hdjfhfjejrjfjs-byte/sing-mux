@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -29,7 +30,28 @@ const CMD_PONG: u8 = 6;
 const HEADER_SIZE: usize = 8;
 const MAX_FRAME_SIZE: usize = 32768;
 const INITIAL_WINDOW: u32 = 262_144;
-const MAX_STREAM_BUFFER: usize = 262_144;
+const MAX_STREAM_BUFFER: u32 = 262_144;
+
+#[derive(Debug, Clone)]
+pub struct SmuxConfig {
+    pub version: u8,
+    pub max_stream_buffer: u32,
+    pub keep_alive_interval: Option<Duration>,
+    pub keep_alive_timeout: Option<Duration>,
+    pub half_close: bool,
+}
+
+impl Default for SmuxConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            max_stream_buffer: MAX_STREAM_BUFFER,
+            keep_alive_interval: None,
+            keep_alive_timeout: None,
+            half_close: false,
+        }
+    }
+}
 
 struct OutFrame {
     ver: u8,
@@ -56,6 +78,7 @@ struct StreamState {
 struct SmuxStreamCore {
     sid: u32,
     half_close: bool,
+    max_stream_buffer: u32,
     local_addr: Socksaddr,
     remote_addr: Socksaddr,
     state: Mutex<StreamState>,
@@ -134,7 +157,8 @@ impl AsyncRead for SmuxStream {
                 st.rx_buf.drain(..n);
                 st.num_read = st.num_read.wrapping_add(n as u32);
                 st.unacked_read = st.unacked_read.saturating_add(n as u32);
-                if st.version == 2 && st.unacked_read >= (MAX_STREAM_BUFFER as u32 / 2) {
+                let max_buf = self.core.max_stream_buffer.max(1024);
+                if st.version == 2 && st.unacked_read >= (max_buf / 2) {
                     st.unacked_read = 0;
                     send_upd = Some((st.version, st.num_read));
                 }
@@ -154,7 +178,7 @@ impl AsyncRead for SmuxStream {
         if let Some((ver, consumed)) = send_upd {
             let mut upd = Vec::with_capacity(8);
             upd.extend_from_slice(&consumed.to_le_bytes());
-            upd.extend_from_slice(&(MAX_STREAM_BUFFER as u32).to_le_bytes());
+            upd.extend_from_slice(&self.core.max_stream_buffer.max(1024).to_le_bytes());
             let _ = self.core.tx.send(OutFrame {
                 ver,
                 cmd: CMD_UPD,
@@ -262,6 +286,8 @@ impl AsyncStream for SmuxStream {
 
 pub struct SmuxSession {
     is_client: bool,
+    version: u8,
+    max_stream_buffer: u32,
     half_close: bool,
     local_addr: Socksaddr,
     remote_addr: Socksaddr,
@@ -275,6 +301,22 @@ pub struct SmuxSession {
 
 impl SmuxSession {
     pub fn new(conn: BoxStream, is_client: bool, is_rmux: bool) -> Self {
+        let cfg = SmuxConfig {
+            half_close: is_rmux,
+            ..SmuxConfig::default()
+        };
+        Self::with_config(conn, is_client, is_rmux, cfg)
+    }
+
+    pub fn with_config(
+        conn: BoxStream,
+        is_client: bool,
+        is_rmux: bool,
+        config: SmuxConfig,
+    ) -> Self {
+        let version = if config.version == 2 { 2 } else { 1 };
+        let max_stream_buffer = config.max_stream_buffer.max(1024);
+        let half_close = is_rmux || config.half_close;
         let local_addr = conn.local_addr().unwrap_or_default();
         let remote_addr = conn.remote_addr().unwrap_or_default();
         let (mut rd, mut wr) = tokio::io::split(conn);
@@ -285,6 +327,32 @@ impl SmuxSession {
             Arc::new(Mutex::new(HashMap::new()));
         let active_count = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
+
+        if let Some(ka_interval) = config.keep_alive_interval.filter(|d| !d.is_zero()) {
+            let tx_ka = tx.clone();
+            let closed_ka = closed.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(ka_interval);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if closed_ka.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if tx_ka
+                        .send(OutFrame {
+                            ver: version,
+                            cmd: CMD_NOP,
+                            sid: 0,
+                            payload: Vec::new(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
 
         // Writer task
         let closed_wr = closed.clone();
@@ -324,10 +392,18 @@ impl SmuxSession {
         let active_rd = active_count.clone();
         let l_addr = local_addr.clone();
         let r_addr = remote_addr.clone();
+        let idle_timeout = config.keep_alive_timeout.filter(|d| !d.is_zero());
         tokio::spawn(async move {
             let mut hdr = [0u8; HEADER_SIZE];
             loop {
-                if rd.read_exact(&mut hdr).await.is_err() {
+                let read_res = match idle_timeout {
+                    Some(dur) => match tokio::time::timeout(dur, rd.read_exact(&mut hdr)).await {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    },
+                    None => rd.read_exact(&mut hdr).await,
+                };
+                if read_res.is_err() {
                     break;
                 }
                 let ver = hdr[0];
@@ -352,7 +428,8 @@ impl SmuxSession {
                                 active_rd.fetch_add(1, Ordering::Relaxed);
                                 let c = Arc::new(SmuxStreamCore {
                                     sid,
-                                    half_close: is_rmux,
+                                    half_close,
+                                    max_stream_buffer,
                                     local_addr: l_addr.clone(),
                                     remote_addr: r_addr.clone(),
                                     state: Mutex::new(StreamState {
@@ -396,13 +473,13 @@ impl SmuxSession {
                             let local_fin = {
                                 let mut st = c.state.lock();
                                 st.peer_fin = true;
-                                if !is_rmux {
+                                if !half_close {
                                     st.local_fin = true;
                                 }
                                 if let Some(w) = st.read_waker.take() {
                                     w.wake();
                                 }
-                                if !is_rmux
+                                if !half_close
                                     && let Some(w) = st.write_waker.take()
                                 {
                                     w.wake();
@@ -466,7 +543,9 @@ impl SmuxSession {
 
         Self {
             is_client,
-            half_close: is_rmux,
+            version,
+            max_stream_buffer,
+            half_close,
             local_addr,
             remote_addr,
             next_sid: AtomicU32::new(if is_client { 3 } else { 2 }),
@@ -513,6 +592,7 @@ impl MuxSession for SmuxSession {
         let core = Arc::new(SmuxStreamCore {
             sid,
             half_close: self.half_close,
+            max_stream_buffer: self.max_stream_buffer,
             local_addr: self.local_addr.clone(),
             remote_addr: self.remote_addr.clone(),
             state: Mutex::new(StreamState {
@@ -520,7 +600,7 @@ impl MuxSession for SmuxSession {
                 peer_fin: false,
                 local_fin: false,
                 session_dead: false,
-                version: 1,
+                version: self.version,
                 num_read: 0,
                 unacked_read: 0,
                 num_written: 0,
@@ -538,7 +618,7 @@ impl MuxSession for SmuxSession {
         if self
             .tx
             .send(OutFrame {
-                ver: 1,
+                ver: self.version,
                 cmd: CMD_SYN,
                 sid,
                 payload: Vec::new(),

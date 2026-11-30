@@ -19,4 +19,6 @@ pub use protocol::{
     TCP_TIMEOUT, VERSION_0, VERSION_1, mux_destination,
 };
 pub use server::{MuxHandler, Service, ServiceOptions};
+pub use session::MuxSession;
+pub use smux::{SmuxConfig, SmuxSession, SmuxStream};
 pub use yamux::{HIDDIFY_MAX_STREAM_WINDOW, INITIAL_STREAM_WINDOW, h_yamux_stream_window};
