@@ -65,10 +65,6 @@ pub struct Client {
 impl Client {
     pub fn new(options: Options) -> io::Result<Self> {
         let protocol = MuxProtocol::parse(&options.protocol)?;
-        let mut min_streams = options.min_streams;
-        if options.max_streams == 0 && options.max_connections == 0 && min_streams == 0 {
-            min_streams = 8;
-        }
         Ok(Self {
             dialer: options
                 .dialer
@@ -76,7 +72,7 @@ impl Client {
             logger: options.logger.unwrap_or_else(nop_logger),
             protocol,
             max_connections: options.max_connections,
-            min_streams,
+            min_streams: options.min_streams,
             max_streams: options.max_streams,
             padding: options.padding,
             brutal: options.brutal,
@@ -107,67 +103,88 @@ impl Client {
             if sessions.len() >= self.max_connections || count < self.min_streams {
                 return Some(best.clone());
             }
-        } else if self.max_streams > 0 && count < self.max_streams {
-            return Some(best.clone());
+        } else {
+            let limit = if self.max_streams > 0 {
+                self.max_streams
+            } else if self.min_streams > 0 {
+                self.min_streams
+            } else {
+                8
+            };
+            if count < limit {
+                return Some(best.clone());
+            }
         }
         None
     }
 
     async fn offer_new(&self, cancel: &CancelToken) -> io::Result<Arc<PooledSession>> {
-        let mux_dst = mux_destination();
-        let dial_fut = self.dialer.dial_stream(cancel, &mux_dst);
-        let raw_conn = tokio::time::timeout(TCP_TIMEOUT, dial_fut)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mux dial timeout"))??;
+        let dial_and_setup = async {
+            let mux_dst = mux_destination();
+            let raw_conn = self.dialer.dial_stream(cancel, &mux_dst).await?;
 
-        let version = if self.padding { VERSION_1 } else { VERSION_0 };
-        let proto_conn: BoxStream = Box::new(ProtocolStream::new(
-            raw_conn,
-            Request {
-                version,
-                protocol: self.protocol,
-                padding: self.padding,
-            },
-        ));
-        let framed_conn: BoxStream = if self.padding {
-            Box::new(PaddingStream::new(proto_conn))
-        } else {
-            proto_conn
+            let version = if self.padding { VERSION_1 } else { VERSION_0 };
+            let proto_conn: BoxStream = Box::new(ProtocolStream::new(
+                raw_conn,
+                Request {
+                    version,
+                    protocol: self.protocol,
+                    padding: self.padding,
+                },
+            ));
+            let framed_conn: BoxStream = if self.padding {
+                Box::new(PaddingStream::new(proto_conn))
+            } else {
+                proto_conn
+            };
+
+            let session = new_client_session(framed_conn, self.protocol).await?;
+            if self.brutal.enabled {
+                let exch = async {
+                    let exch_stream = session.open_stream().await?;
+                    let mut brutal_conn = MuxClientStream::new(
+                        exch_stream,
+                        Socksaddr::from_host_port(BRUTAL_EXCHANGE_DOMAIN, 0),
+                        None,
+                    );
+                    let req_bytes = encode_brutal_request(self.brutal.receive_bps);
+                    brutal_conn
+                        .write_all(&req_bytes)
+                        .await
+                        .map_err(|e| io::Error::other(format!("brutal exchange write: {e}")))?;
+                    let _ = brutal_conn.flush().await;
+                    let server_recv_bps = read_brutal_response(&mut brutal_conn)
+                        .await
+                        .map_err(|e| io::Error::other(format!("brutal exchange read: {e}")))?;
+                    let _ = brutal_conn.shutdown().await;
+                    let agreed_send = self.brutal.send_bps.min(server_recv_bps);
+                    self.logger.debug(&format!(
+                        "sing-mux brutal negotiated send_bps={agreed_send}"
+                    ));
+                    Ok::<(), io::Error>(())
+                };
+                if let Err(e) = exch.await {
+                    session.close();
+                    return Err(e);
+                }
+            }
+
+            Ok(Arc::new(PooledSession {
+                session,
+                streams: AtomicUsize::new(0),
+                removed: AtomicBool::new(false),
+            }))
         };
 
-        let session = new_client_session(framed_conn, self.protocol).await?;
-        if self.brutal.enabled {
-            let exch_stream = session.open_stream().await?;
-            let mut brutal_conn = MuxClientStream::new(
-                exch_stream,
-                Socksaddr::from_host_port(BRUTAL_EXCHANGE_DOMAIN, 0),
-                None,
-            );
-            let req_bytes = encode_brutal_request(self.brutal.receive_bps);
-            if let Err(e) = brutal_conn.write_all(&req_bytes).await {
-                session.close();
-                return Err(io::Error::other(format!("brutal exchange write: {e}")));
+        tokio::select! {
+            _ = cancel.cancelled() => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                cancel.cause().unwrap_or_else(|| "mux dial cancelled".to_string()),
+            )),
+            res = tokio::time::timeout(TCP_TIMEOUT, dial_and_setup) => {
+                res.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mux dial timeout"))?
             }
-            let _ = brutal_conn.flush().await;
-            let server_recv_bps = match read_brutal_response(&mut brutal_conn).await {
-                Ok(v) => v,
-                Err(e) => {
-                    session.close();
-                    return Err(io::Error::other(format!("brutal exchange read: {e}")));
-                }
-            };
-            let _ = brutal_conn.shutdown().await;
-            let agreed_send = self.brutal.send_bps.min(server_recv_bps);
-            self.logger.debug(&format!(
-                "sing-mux brutal negotiated send_bps={agreed_send}"
-            ));
         }
-
-        Ok(Arc::new(PooledSession {
-            session,
-            streams: AtomicUsize::new(0),
-            removed: AtomicBool::new(false),
-        }))
     }
 
     async fn offer(&self, cancel: &CancelToken) -> io::Result<Arc<PooledSession>> {
@@ -220,6 +237,12 @@ impl Client {
     ) -> io::Result<(BoxStream, Box<dyn FnOnce() + Send + Sync>)> {
         let mut last_err = None;
         for _ in 0..2 {
+            if cancel.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    cancel.cause().unwrap_or_else(|| "mux cancelled".to_string()),
+                ));
+            }
             let entry = match self.offer(cancel).await {
                 Ok(s) => s,
                 Err(e) => {

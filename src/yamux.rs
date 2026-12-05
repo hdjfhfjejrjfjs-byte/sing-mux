@@ -43,7 +43,8 @@ const MAX_WRITE_CHUNK: usize = 32768;
 /// limit (e.g., iOS 50 MB NetworkExtension) is active.
 #[inline]
 pub fn h_yamux_stream_window() -> u32 {
-    if is_low_memory() || memory_limit_bytes() < u64::MAX {
+    let limit = memory_limit_bytes();
+    if is_low_memory() || (limit > 0 && limit < u64::MAX) {
         INITIAL_STREAM_WINDOW
     } else {
         HIDDIFY_MAX_STREAM_WINDOW
@@ -682,6 +683,8 @@ mod tests {
     #[test]
     fn test_h_yamux_stream_window() {
         set_low_memory(false);
+        set_memory_limit_bytes(0);
+        assert_eq!(h_yamux_stream_window(), 1 << 20);
         set_memory_limit_bytes(u64::MAX);
         assert_eq!(h_yamux_stream_window(), 1 << 20);
 
@@ -691,6 +694,6 @@ mod tests {
 
         set_memory_limit_bytes(50 * 1024 * 1024);
         assert_eq!(h_yamux_stream_window(), 256 * 1024);
-        set_memory_limit_bytes(u64::MAX);
+        set_memory_limit_bytes(0);
     }
 }

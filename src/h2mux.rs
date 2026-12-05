@@ -224,6 +224,12 @@ impl MuxSession for H2ClientSession {
             .ready()
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2mux client closed",
+            ));
+        }
 
         let req = Request::builder()
             .method(Method::CONNECT)
@@ -292,7 +298,8 @@ impl H2ServerSession {
             let frame_sz = preferred_stream_buffer_size().clamp(16384, 1 << 20) as u32;
             let Ok(mut h2_conn) = h2::server::Builder::new()
                 .initial_window_size(1 << 20)
-                .initial_connection_window_size(4 << 20)
+                .initial_connection_window_size(16 << 20)
+                .max_concurrent_streams(1024)
                 .max_frame_size(frame_sz)
                 .handshake(conn)
                 .await
